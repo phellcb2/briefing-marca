@@ -270,7 +270,7 @@ details pre{white-space:pre-wrap;font-family:inherit;font-size:13.5px;margin-top
       </div>
       <button type="button" class="btn sec" id="editar" style="width:100%">Voltar e ajustar</button>
     </div>
-    <div class="ok" id="ok">Obrigado! Assim que recebermos, a gente começa a desenhar. 🙌</div>
+    <div class="ok" id="ok"><span id="okMsg">Obrigado! Assim que recebermos, a gente começa a desenhar. 🙌</span><a class="btn lin" id="avisar" target="_blank" rel="noopener" style="margin-top:12px" hidden>Avisar no WhatsApp que enviei</a></div>
     <details><summary>Ver o texto do briefing</summary><pre id="resumoTxt"></pre></details>
   </section>
 
@@ -287,6 +287,9 @@ const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"
 const P=new URLSearchParams(location.search);
 const AG={nome:(P.get("ag")||"").trim(),wa:(P.get("wa")||"").replace(/\D/g,"")};
 const KEY="briefing-marca-v1";
+/* Receptor no Google Drive da agência (Apps Script). Só grava com o código do link (?k=). Sem código, o envio vai pelo WhatsApp. */
+const ENDPOINT="https://script.google.com/macros/s/AKfycby1wkdY3yfzJUSsPWq35WdvzntJypHADsiip5At6PYK_aX7GnkhXJwqRco4Oelwxh59nA/exec";
+const CODIGO=(P.get("k")||"").trim();
 
 /* ---------- opções ---------- */
 const SEG=["Alimentação","Beleza e estética","Saúde","Advocacia","Moda","Música e eventos","Imóveis","Educação","Tecnologia","Fitness","Pet","Turismo e hospedagem","Serviços","Outro"];
@@ -476,16 +479,18 @@ function textoResumo(){
   L.push(`7. LETRAS: ${nomesDe(FONTES,S.fontes).join(", ")||"—"}`);
   L.push(`8. FORMATO DA LOGO: ${nomesDe(LOGOS,S.logos).join(", ")||"—"}`);
   L.push(`9. REFERÊNCIAS: ${S.refs.trim()||"—"}${refs.length?` (+${refs.length} imagem${refs.length>1?"ns":""})`:""}`,`   Não quer: ${S.naoquer.trim()||"—"}`,"");
-  const t=tracos();
-  L.push("RESUMO PARA CRIAÇÃO",
-    `Logo para "${nomeAtual()}"${segmento()?", "+segmento().toLowerCase():""}${S.publico.length?", para "+S.publico.join(", ").toLowerCase():""}. `+
+  L.push("RESUMO PARA CRIAÇÃO",criacao());
+  return L.join("\n");
+}
+function criacao(){
+  const t=tracos(),pal=S.paletas.map(id=>PALETAS.find(p=>p.id===id)).filter(Boolean);
+  return(`Logo para "${nomeAtual()}"${segmento()?", "+segmento().toLowerCase():""}${S.publico.length?", para "+S.publico.join(", ").toLowerCase():""}. `+
     `Personalidade ${t.length?t.join(", ").toLowerCase():"equilibrada"}`+(S.palavras.length?`; deve transmitir ${S.palavras.join(", ").toLowerCase()}`:"")+". "+
     (S.estilos.length?`Estilo ${nomesDe(ESTILOS,S.estilos).join(" + ").toLowerCase()}. `:"")+
     (pal.length?`Cores da paleta ${pal.map(p=>p.nome.toLowerCase()).join(" ou ")}. `:"")+
     (S.fontes.length?`Letra ${nomesDe(FONTES,S.fontes).join(" ou ").toLowerCase()}. `:"")+
     (S.logos.length?`Formato: ${nomesDe(LOGOS,S.logos).join(" ou ").toLowerCase()}. `:"")+
-    (S.evitar.length||S.naoquer.trim()?`Evitar: ${[S.evitar.join(", ").toLowerCase(),S.naoquer.trim()].filter(Boolean).join("; ")}.`:""));
-  return L.join("\n");
+    (S.evitar.length||S.naoquer.trim()?`Evitar: ${[S.evitar.join(", ").toLowerCase(),S.naoquer.trim()].filter(Boolean).join("; ")}.`:"")).trim();
 }
 function linhas(x,t,maxW){const out=[];let l="";for(const w of String(t).split(" ")){const p=l?l+" "+w:w;if(x.measureText(p).width>maxW&&l){out.push(l);l=w}else l=p}if(l)out.push(l);return out}
 function rr(x,X,Y,w,h,r){x.beginPath();x.moveTo(X+r,Y);x.arcTo(X+w,Y,X+w,Y+h,r);x.arcTo(X+w,Y+h,X,Y+h,r);x.arcTo(X,Y+h,X,Y,r);x.arcTo(X,Y,X+w,Y,r);x.closePath()}
@@ -530,18 +535,55 @@ function baixar(blob,nome){const a=document.createElement("a");a.href=URL.create
 $("#baixarImg").addEventListener("click",()=>resumoPng&&baixar(resumoPng,`briefing-${slug()}.png`));
 $("#baixarAudio").addEventListener("click",()=>audioBlob&&baixar(audioBlob,`historia-${slug()}.${extAudio(audioBlob.type)}`));
 $("#copiar").addEventListener("click",async()=>{const t=textoResumo();try{await navigator.clipboard.writeText(t);toast("Texto copiado")}catch(e){const ta=document.createElement("textarea");ta.value=t;document.body.appendChild(ta);ta.select();document.execCommand("copy");ta.remove();toast("Texto copiado")}});
-$("#enviar").addEventListener("click",async()=>{
-  if(!resumoPng)await montarResumo();
+const paraB64=blob=>new Promise((ok,erro)=>{const r=new FileReader();r.onload=()=>ok(String(r.result).split(",")[1]||"");r.onerror=erro;r.readAsDataURL(blob)});
+/* reduz a imagem de referência para no máximo 1600 px (JPEG), para o envio ficar leve no 4G */
+async function reduzir(f){
+  try{const url=URL.createObjectURL(f),img=await new Promise((ok,erro)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=erro;i.src=url});
+    const k=Math.min(1,1600/Math.max(img.naturalWidth,img.naturalHeight)),c=document.createElement("canvas");
+    c.width=Math.round(img.naturalWidth*k);c.height=Math.round(img.naturalHeight*k);c.getContext("2d").drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(url);
+    const b=await new Promise(r=>c.toBlob(r,"image/jpeg",.85));return b?{blob:b,nome:f.name.replace(/\.[^.]+$/,"")+".jpg"}:{blob:f,nome:f.name};
+  }catch(e){return{blob:f,nome:f.name}}
+}
+async function enviarPlanilha(){
+  const arq=async(blob,nome)=>({nome,tipo:blob.type||"application/octet-stream",b64:await paraB64(blob)});
+  const r=Object.assign({},S);delete r._at;delete r._audioSeg;
+  const imgs=[];for(const f of refs){const x=await reduzir(f);imgs.push(await arq(x.blob,x.nome))}
+  const corpo={token:CODIGO,marca:nomeAtual(),segmento:segmento(),estilos:nomesDe(ESTILOS,S.estilos).join(", "),
+    paletas:S.paletas.map(id=>(PALETAS.find(p=>p.id===id)||{}).nome).filter(Boolean).join(", "),fontes:nomesDe(FONTES,S.fontes).join(", "),
+    logos:nomesDe(LOGOS,S.logos).join(", "),criacao:criacao(),texto:textoResumo(),respostas:r,
+    resumoPng:await arq(resumoPng,`briefing-${slug()}.png`),
+    audio:audioBlob?await arq(audioBlob,`historia-${slug()}.${extAudio(audioBlob.type)}`):null,imagens:imgs};
+  const ctl=new AbortController(),t=setTimeout(()=>ctl.abort(),90000);
+  try{const res=await fetch(ENDPOINT,{method:"POST",body:JSON.stringify(corpo),signal:ctl.signal});const j=await res.json();return !!(j&&j.ok)}
+  finally{clearTimeout(t)}
+}
+async function enviarCompartilhar(){
+  const texto=textoResumo(),titulo="Briefing de marca · "+nomeAtual();
   const arq=[new File([resumoPng],`briefing-${slug()}.png`,{type:"image/png"})];
   if(audioBlob)arq.push(new File([audioBlob],`historia-${slug()}.${extAudio(audioBlob.type)}`,{type:audioBlob.type}));
   refs.forEach(f=>arq.push(f));
-  const texto=textoResumo(),titulo="Briefing de marca · "+nomeAtual();
+  arq.push(new File([texto],`briefing-${slug()}.txt`,{type:"text/plain"}));
   const tentar=async files=>{if(!(navigator.canShare&&navigator.share))return false;const d={files,text:texto,title:titulo};if(!navigator.canShare(d))return false;await navigator.share(d);return true};
-  try{
-    if(await tentar(arq)||await tentar(arq.slice(0,1))){$("#ok").classList.add("on");return}
-  }catch(e){if(e&&e.name==="AbortError")return}
+  try{if(await tentar(arq)||await tentar(arq.slice(0,1))){$("#ok").classList.add("on");return}}
+  catch(e){if(e&&e.name==="AbortError")return}
   window.open($("#abrirWa").href,"_blank","noopener");
   toast(audioBlob||refs.length?"Mande também a imagem e o áudio (botões abaixo)":"Abrimos o WhatsApp com o texto");
+}
+let enviado=false;
+$("#enviar").addEventListener("click",async()=>{
+  const b=$("#enviar");if(b.disabled)return;
+  if(!resumoPng)await montarResumo();
+  if(ENDPOINT&&CODIGO&&!enviado){
+    b.disabled=true;b.textContent="Enviando…";
+    let ok=false;try{ok=await enviarPlanilha()}catch(e){ok=false}
+    b.disabled=false;
+    if(ok){enviado=true;b.textContent="Enviado ✓";$("#okMsg").textContent="Recebemos o seu briefing! Assim que olharmos, a gente começa a desenhar. 🙌";
+      const msg=`Oi! Acabei de enviar o briefing da marca ${nomeAtual()}.`;$("#avisar").href=(AG.wa?`https://wa.me/${AG.wa}`:"https://wa.me/")+"?text="+encodeURIComponent(msg);$("#avisar").hidden=false;
+      $("#ok").classList.add("on");$("#ok").scrollIntoView({behavior:"smooth",block:"center"});return}
+    b.textContent="Enviar para a agência";toast("Não consegui enviar pela internet. Vamos pelo WhatsApp.");
+  }
+  if(enviado){toast("Já recebemos ✓");return}
+  await enviarCompartilhar();
 });
 
 atualizarNome();ir(0);
